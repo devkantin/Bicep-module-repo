@@ -1,0 +1,20 @@
+name: Module — Virtual Network
+
+on:
+  push:
+    branches: [main]
+    paths: ['modules/virtual-network/**']
+  pull_request:
+    paths: ['modules/virtual-network/**']
+  workflow_dispatch:
+
+jobs:
+  test:
+    uses: ./.github/workflows/_test-module.yml
+    with:
+      module-name: virtual-network
+      az-modules: 'Az.Accounts,Az.Network'
+    secrets:
+      AZURE_CLIENT_ID:       ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID:       ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}

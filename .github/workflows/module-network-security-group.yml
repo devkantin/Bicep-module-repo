@@ -1,0 +1,20 @@
+name: Module — Network Security Group
+
+on:
+  push:
+    branches: [main]
+    paths: ['modules/network-security-group/**']
+  pull_request:
+    paths: ['modules/network-security-group/**']
+  workflow_dispatch:
+
+jobs:
+  test:
+    uses: ./.github/workflows/_test-module.yml
+    with:
+      module-name: network-security-group
+      az-modules: 'Az.Accounts,Az.Network'
+    secrets:
+      AZURE_CLIENT_ID:       ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID:       ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}

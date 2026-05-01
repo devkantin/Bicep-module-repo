@@ -1,0 +1,20 @@
+name: Module — Storage Account
+
+on:
+  push:
+    branches: [main]
+    paths: ['modules/storage-account/**']
+  pull_request:
+    paths: ['modules/storage-account/**']
+  workflow_dispatch:
+
+jobs:
+  test:
+    uses: ./.github/workflows/_test-module.yml
+    with:
+      module-name: storage-account
+      az-modules: 'Az.Accounts,Az.Storage'
+    secrets:
+      AZURE_CLIENT_ID:       ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID:       ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}

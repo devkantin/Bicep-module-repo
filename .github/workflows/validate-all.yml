@@ -1,0 +1,135 @@
+name: Validate All Modules
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'modules/**'
+      - '.github/workflows/**'
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+  security-events: write
+
+concurrency:
+  group: validate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-all:
+    name: Lint all modules
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Bicep CLI
+        run: az bicep install
+
+      - name: Lint all module main files
+        run: |
+          FAILED=0
+          for f in modules/*/main.bicep; do
+            MODULE=$(echo "$f" | cut -d/ -f2)
+            echo "── Linting $MODULE ──"
+            az bicep lint --file "$f" && echo "  OK" || { echo "  FAILED"; FAILED=1; }
+          done
+          exit $FAILED
+
+      - name: Lint all test wrapper files
+        run: |
+          FAILED=0
+          for f in modules/*/tests/deploy.test.bicep; do
+            MODULE=$(echo "$f" | cut -d/ -f2)
+            echo "── Linting $MODULE test ──"
+            az bicep lint --file "$f" && echo "  OK" || { echo "  FAILED"; FAILED=1; }
+          done
+          exit $FAILED
+
+  security-all:
+    name: Security scan all modules
+    runs-on: ubuntu-latest
+    needs: lint-all
+    strategy:
+      matrix:
+        module:
+          - virtual-network
+          - network-security-group
+          - storage-account
+          - key-vault
+          - linux-vm
+          - windows-vm
+          - app-service
+          - log-analytics
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build ${{ matrix.module }} to ARM
+        run: az bicep build --file modules/${{ matrix.module }}/main.bicep --outfile /tmp/${{ matrix.module }}.json
+
+      - name: Checkov — ${{ matrix.module }}
+        uses: bridgecrewio/checkov-action@master
+        with:
+          file: /tmp/${{ matrix.module }}.json
+          framework: arm
+          soft_fail: true
+
+  what-if-summary:
+    name: What-If summary (dev)
+    runs-on: ubuntu-latest
+    needs: lint-all
+    environment: dev
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Create temporary RG for what-if
+        run: |
+          az group create \
+            --name rg-whatif-pr-${{ github.run_id }} \
+            --location eastus \
+            --tags purpose=whatif pr=${{ github.event.pull_request.number }}
+
+      - name: Run what-if on all changed modules
+        id: whatif
+        run: |
+          OUTPUT=""
+          for f in modules/*/tests/deploy.test.bicep; do
+            MODULE=$(echo "$f" | cut -d/ -f2)
+            echo "=== $MODULE ===" >> /tmp/whatif.txt
+            az deployment group what-if \
+              --resource-group rg-whatif-pr-${{ github.run_id }} \
+              --template-file "$f" \
+              --no-pretty-print 2>&1 | head -40 >> /tmp/whatif.txt || true
+            echo "" >> /tmp/whatif.txt
+          done
+
+      - name: Cleanup what-if RG
+        if: always()
+        run: az group delete --name rg-whatif-pr-${{ github.run_id }} --yes --no-wait 2>/dev/null || true
+
+      - name: Post what-if as PR comment
+        uses: actions/github-script@v7
+        if: github.event_name == 'pull_request'
+        with:
+          script: |
+            const fs = require('fs');
+            const out = fs.existsSync('/tmp/whatif.txt') ? fs.readFileSync('/tmp/whatif.txt', 'utf8') : 'No output';
+            const body = out.length > 60000 ? out.substring(0, 60000) + '\n...(truncated)' : out;
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `## What-If Preview — All Modules\n\`\`\`\n${body}\n\`\`\``
+            });

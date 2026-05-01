@@ -1,0 +1,179 @@
+name: _test-module (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      module-name:
+        description: 'Module directory name under modules/'
+        required: true
+        type: string
+      az-modules:
+        description: 'Comma-separated Az PowerShell modules to install for Pester'
+        required: false
+        type: string
+        default: 'Az.Accounts'
+      extra-param-name:
+        description: 'Bicep parameter name that maps to the EXTRA_PARAM secret (e.g. sshPublicKey)'
+        required: false
+        type: string
+        default: ''
+    secrets:
+      AZURE_CLIENT_ID:
+        required: true
+      AZURE_TENANT_ID:
+        required: true
+      AZURE_SUBSCRIPTION_ID:
+        required: true
+      EXTRA_PARAM:
+        required: false
+        description: 'Optional secret value passed as the bicep parameter named by extra-param-name'
+
+jobs:
+  # ─── Lint ───────────────────────────────────────────────────────────────────
+  lint:
+    name: Lint — ${{ inputs.module-name }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Bicep CLI
+        run: az bicep install && az bicep version
+
+      - name: Lint module
+        run: az bicep lint --file modules/${{ inputs.module-name }}/main.bicep
+
+      - name: Lint test wrapper
+        run: az bicep lint --file modules/${{ inputs.module-name }}/tests/deploy.test.bicep
+
+      - name: Build module to ARM JSON
+        run: az bicep build --file modules/${{ inputs.module-name }}/main.bicep --outfile /tmp/module.json
+
+      - name: Upload ARM template
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm-${{ inputs.module-name }}-${{ github.run_id }}
+          path: /tmp/module.json
+          retention-days: 1
+
+  # ─── Security scan ──────────────────────────────────────────────────────────
+  security:
+    name: Security — ${{ inputs.module-name }}
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download ARM template
+        uses: actions/download-artifact@v4
+        with:
+          name: arm-${{ inputs.module-name }}-${{ github.run_id }}
+          path: /tmp
+
+      - name: Checkov security scan
+        uses: bridgecrewio/checkov-action@master
+        with:
+          file: /tmp/module.json
+          framework: arm
+          soft_fail: true
+
+  # ─── Deploy & Test ──────────────────────────────────────────────────────────
+  deploy-and-test:
+    name: Deploy & Test — ${{ inputs.module-name }}
+    runs-on: ubuntu-latest
+    needs: lint
+    environment: dev
+    env:
+      RG: rg-btest-${{ inputs.module-name }}-${{ github.run_id }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Create test resource group
+        run: |
+          az group create \
+            --name "${{ env.RG }}" \
+            --location eastus \
+            --tags module=${{ inputs.module-name }} purpose=ci-test run=${{ github.run_id }}
+
+      - name: Deploy test wrapper
+        env:
+          EXTRA_PARAM_NAME:  ${{ inputs.extra-param-name }}
+          EXTRA_PARAM_VALUE: ${{ secrets.EXTRA_PARAM }}
+        run: |
+          EXTRA_ARGS=""
+          if [ -n "$EXTRA_PARAM_NAME" ] && [ -n "$EXTRA_PARAM_VALUE" ]; then
+            EXTRA_ARGS="--parameters ${EXTRA_PARAM_NAME}=${EXTRA_PARAM_VALUE}"
+          fi
+
+          az deployment group create \
+            --resource-group "${{ env.RG }}" \
+            --template-file "modules/${{ inputs.module-name }}/tests/deploy.test.bicep" \
+            --name "btest-${{ github.run_id }}" \
+            $EXTRA_ARGS
+
+      - name: Install Az PowerShell modules
+        shell: pwsh
+        run: |
+          $mods = "${{ inputs.az-modules }}" -split ',' | ForEach-Object { $_.Trim() }
+          Install-Module -Name $mods -Force -AllowClobber -Scope CurrentUser -ErrorAction Stop
+          Install-Module -Name Pester -MinimumVersion '5.0.0' -Force -Scope CurrentUser -ErrorAction Stop
+
+      - name: Run Pester tests
+        shell: pwsh
+        run: |
+          $container = New-PesterContainer `
+            -Path "modules/${{ inputs.module-name }}/tests/validate.tests.ps1" `
+            -Data @{
+              ResourceGroupName = '${{ env.RG }}'
+              SubscriptionId    = '${{ secrets.AZURE_SUBSCRIPTION_ID }}'
+            }
+          $cfg = New-PesterConfiguration
+          $cfg.Run.Container         = $container
+          $cfg.Output.Verbosity      = 'Detailed'
+          $cfg.TestResult.Enabled    = $true
+          $cfg.TestResult.OutputPath = 'test-results.xml'
+          $cfg.Run.Exit              = $true
+          Invoke-Pester -Configuration $cfg
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pester-${{ inputs.module-name }}-${{ github.run_id }}
+          path: test-results.xml
+
+      - name: Publish test results
+        uses: dorny/test-reporter@v1
+        if: always()
+        with:
+          name: Pester — ${{ inputs.module-name }}
+          path: test-results.xml
+          reporter: java-junit
+
+  # ─── Cleanup (always runs) ──────────────────────────────────────────────────
+  cleanup:
+    name: Cleanup — ${{ inputs.module-name }}
+    runs-on: ubuntu-latest
+    needs: [deploy-and-test]
+    if: always()
+    env:
+      RG: rg-btest-${{ inputs.module-name }}-${{ github.run_id }}
+    steps:
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Delete test resource group
+        run: |
+          az group delete --name "${{ env.RG }}" --yes --no-wait 2>/dev/null || true
+          echo "Cleanup of ${{ env.RG }} initiated."
